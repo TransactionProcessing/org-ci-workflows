@@ -74,10 +74,31 @@ jobs:
           $files = @(git -c core.quotePath=false ls-files -- '*.cs' '*.fs' '*.vb')
           if ($LASTEXITCODE -ne 0) { throw 'Unable to list tracked source files.' }
 
-          $locations = [regex]::Matches(
+          $locations = @([regex]::Matches(
             [string]$evidence.failed_log_excerpt,
             '(?im)\bin (?<path>[^\r\n]+?\.(?:cs|fs|vb)):line (?<line>[1-9][0-9]{0,6})\b'
-          )
+          ))
+
+          if (!$locations.Count) {
+            $typeNames = [regex]::Matches(
+              [string]$evidence.failed_log_excerpt,
+              'DataTransferObjects\.(?<type>[A-Za-z_][A-Za-z0-9_]{2,79})\b'
+            ) | ForEach-Object { $_.Groups['type'].Value } | Select-Object -Unique -First 3
+
+            foreach ($typeName in $typeNames) {
+              $hits = @(git grep -n -w -F -e $typeName -- '*.cs' '*.fs' '*.vb' | Select-Object -First 8)
+              foreach ($hit in $hits) {
+                if ($hit -match '^(?<path>[^:]+):(?<line>[0-9]+):') {
+                  $location = [regex]::Match(
+                    ('in {0}:line {1}' -f $Matches.path, $Matches.line),
+                    '\bin (?<path>.+):line (?<line>[0-9]+)'
+                  )
+                  $locations += $location
+                }
+              }
+            }
+          }
+
           $seen = [System.Collections.Generic.HashSet[string]]::new()
           $evidence.source_excerpts = @(
             foreach ($location in $locations) {
@@ -99,7 +120,7 @@ jobs:
               $last = [Math]::Min($code.Count, $line + 8)
               [ordered]@{
                 path = $file
-                stack_line = $line
+                reference_line = $line
                 lines = @($first..$last | ForEach-Object {
                   $text = $code[$_ - 1]
                   '{0}: {1}' -f $_, $text.Substring(0, [Math]::Min(300, $text.Length))
