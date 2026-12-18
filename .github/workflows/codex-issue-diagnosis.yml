@@ -44,10 +44,30 @@ jobs:
             } else {
               Write-Warning "Could not resolve the failed run commit. Using the default branch."
             }
-            $lines = gh run view $runId --repo $env:GITHUB_REPOSITORY --log-failed 2>$null
-            if ($LASTEXITCODE -eq 0 -and $lines) {
-              $excerpt = ($lines | Select-Object -Last 180) -join "`n"
-              $evidence.failed_log_excerpt = $excerpt.Substring([Math]::Max(0, $excerpt.Length - 18000))
+            $lines = @(gh run view $runId --repo $env:GITHUB_REPOSITORY --log-failed 2>$null)
+            $failurePattern = '(?i)\b[A-Z][A-Za-z]*(?:Exception|Error)\s*:|\b(?:could not be deserialized|error (?:CS|MSB|NU)[0-9]+)\b'
+            if ($LASTEXITCODE -ne 0 -or !($lines -match $failurePattern)) {
+              $fullLogs = @(gh run view $runId --repo $env:GITHUB_REPOSITORY --log 2>$null)
+              if ($LASTEXITCODE -eq 0 -and $fullLogs.Count) { $lines = $fullLogs }
+            }
+            if ($lines.Count) {
+              $lines = @($lines -replace '\x1b\[[0-?]*[ -/]*[@-~]', '')
+              $seenErrors = [System.Collections.Generic.HashSet[string]]::new()
+              $windows = @(
+                for ($index = 0; $index -lt $lines.Count; $index++) {
+                  if ($lines[$index] -notmatch $failurePattern) { continue }
+                  $message = $lines[$index] -replace '^.*?\d{4}-\d{2}-\d{2}T\S+\s+', ''
+                  if (!$seenErrors.Add($message.Trim())) { continue }
+                  $first = [Math]::Max(0, $index - 4)
+                  $last = [Math]::Min($lines.Count - 1, $index + 24)
+                  $lines[$first..$last] -join "`n"
+                  if ($seenErrors.Count -ge 4) { break }
+                }
+              )
+              if (!$windows.Count) { $windows = @(($lines | Select-Object -Last 60) -join "`n") }
+              $excerpt = $windows -join "`n---`n"
+              $evidence.failed_log_excerpt = $excerpt.Substring(0, [Math]::Min(22000, $excerpt.Length))
+              Write-Host "Collected $($lines.Count) log lines and retained $($seenErrors.Count) distinct error windows."
             } else {
               $evidence.log_status = "Failed-job logs unavailable for run $runId."
               Write-Warning $evidence.log_status
@@ -76,7 +96,7 @@ jobs:
 
           $locations = @([regex]::Matches(
             [string]$evidence.failed_log_excerpt,
-            '(?im)\bin (?<path>[^\r\n]+?\.(?:cs|fs|vb)):line (?<line>[1-9][0-9]{0,6})\b'
+            '(?im)\bin (?<path>[^\r\n]+?\.(?:cs|fs|vb)):(?:line\s+)?(?<line>[1-9][0-9]{0,6})\b'
           ))
 
           if (!$locations.Count) {
@@ -128,6 +148,7 @@ jobs:
               }
             }
           )
+          Write-Host "Checked out $($evidence.source_commit); collected $($evidence.source_excerpts.Count) numbered source excerpts."
           $evidence | ConvertTo-Json -Depth 7 |
             Set-Content -LiteralPath $evidencePath -Encoding utf8
 
