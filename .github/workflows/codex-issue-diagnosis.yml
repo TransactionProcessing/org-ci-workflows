@@ -34,6 +34,7 @@ jobs:
           $run = [regex]::Match([string]$issueBody, $runPattern)
           $evidence = [ordered]@{ issue = ($issue | ConvertFrom-Json) }
 
+          $evidence.log_status = 'No same-repository Actions run link found in the issue.'
           $sourceRef = $env:DEFAULT_BRANCH
           if ($run.Success) {
             $runId = $run.Groups[1].Value
@@ -45,31 +46,46 @@ jobs:
               Write-Warning "Could not resolve the failed run commit. Using the default branch."
             }
             $lines = @(gh run view $runId --repo $env:GITHUB_REPOSITORY --log-failed 2>$null)
+            if ($LASTEXITCODE -ne 0) { $lines = @() }
+            $logScope = 'failed-job log'
             $failurePattern = '(?i)\b[A-Z][A-Za-z]*(?:Exception|Error)\s*:|\b(?:could not be deserialized|error (?:CS|MSB|NU)[0-9]+)\b'
-            if ($LASTEXITCODE -ne 0 -or !($lines -match $failurePattern)) {
-              $fullLogs = @(gh run view $runId --repo $env:GITHUB_REPOSITORY --log 2>$null)
-              if ($LASTEXITCODE -eq 0 -and $fullLogs.Count) { $lines = $fullLogs }
+            if (!($lines -match $failurePattern)) {
+              $runLogs = @(gh run view $runId --repo $env:GITHUB_REPOSITORY --log 2>$null)
+              if ($LASTEXITCODE -eq 0 -and $runLogs.Count) {
+                $lines = $runLogs
+                $logScope = 'workflow run log'
+              }
             }
+
             if ($lines.Count) {
               $lines = @($lines -replace '\x1b\[[0-?]*[ -/]*[@-~]', '')
-              $seenErrors = [System.Collections.Generic.HashSet[string]]::new()
-              $windows = @(
-                for ($index = 0; $index -lt $lines.Count; $index++) {
-                  if ($lines[$index] -notmatch $failurePattern) { continue }
-                  $message = $lines[$index] -replace '^.*?\d{4}-\d{2}-\d{2}T\S+\s+', ''
-                  if (!$seenErrors.Add($message.Trim())) { continue }
-                  $first = [Math]::Max(0, $index - 4)
-                  $last = [Math]::Min($lines.Count - 1, $index + 24)
-                  $lines[$first..$last] -join "`n"
-                  if ($seenErrors.Count -ge 4) { break }
-                }
-              )
-              if (!$windows.Count) { $windows = @(($lines | Select-Object -Last 60) -join "`n") }
-              $excerpt = $windows -join "`n---`n"
-              $evidence.failed_log_excerpt = $excerpt.Substring(0, [Math]::Min(22000, $excerpt.Length))
-              Write-Host "Collected $($lines.Count) log lines and retained $($seenErrors.Count) distinct error windows."
+              $log = $lines -join "`n"
+              $logBytes = [Text.Encoding]::UTF8.GetByteCount($log)
+              # Reserve room for source excerpts, the issue, and the diagnosis.
+              if ($logBytes -le 180000) {
+                $evidence.build_log = $log
+                $evidence.log_status = "Full $logScope supplied ($($lines.Count) lines)."
+              } else {
+                $seenErrors = [System.Collections.Generic.HashSet[string]]::new()
+                $windows = @(
+                  for ($index = 0; $index -lt $lines.Count; $index++) {
+                    if ($lines[$index] -notmatch $failurePattern) { continue }
+                    $message = $lines[$index] -replace '^.*?\d{4}-\d{2}-\d{2}T\S+\s+', ''
+                    if (!$seenErrors.Add($message.Trim())) { continue }
+                    $first = [Math]::Max(0, $index - 4)
+                    $last = [Math]::Min($lines.Count - 1, $index + 24)
+                    $lines[$first..$last] -join "`n"
+                    if ($seenErrors.Count -ge 4) { break }
+                  }
+                )
+                if (!$windows.Count) { $windows = @(($lines | Select-Object -Last 60) -join "`n") }
+                $excerpt = $windows -join "`n---`n"
+                $evidence.build_log = $excerpt.Substring(0, [Math]::Min(22000, $excerpt.Length))
+                $evidence.log_status = "Excerpt supplied from $logScope ($($lines.Count) original lines, $logBytes bytes)."
+              }
+              Write-Host $evidence.log_status
             } else {
-              $evidence.log_status = "Failed-job logs unavailable for run $runId."
+              $evidence.log_status = "Build logs unavailable for run $runId."
               Write-Warning $evidence.log_status
             }
           }
@@ -95,13 +111,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Unable to list tracked source files.' }
 
           $locations = @([regex]::Matches(
-            [string]$evidence.failed_log_excerpt,
+            [string]$evidence.build_log,
             '(?im)\bin (?<path>[^\r\n]+?\.(?:cs|fs|vb)):(?:line\s+)?(?<line>[1-9][0-9]{0,6})\b'
           ))
 
           if (!$locations.Count) {
             $typeNames = [regex]::Matches(
-              [string]$evidence.failed_log_excerpt,
+              [string]$evidence.build_log,
               'DataTransferObjects\.(?<type>[A-Za-z_][A-Za-z0-9_]{2,79})\b'
             ) | ForEach-Object { $_.Groups['type'].Value } | Select-Object -Unique -First 3
 
@@ -181,6 +197,9 @@ jobs:
             throw 'Codex produced no diagnosis.'
           }
 
+          $evidence = Get-Content -LiteralPath "$env:RUNNER_TEMP/codex-issue.json" -Raw | ConvertFrom-Json
+          Add-Content -LiteralPath $report -Value "`n`n**Log evidence:** $($evidence.log_status)" -Encoding utf8
+
       - uses: actions/upload-artifact@v4
         with:
           name: codex-diagnosis
@@ -213,7 +232,7 @@ jobs:
             const [file] = fs.readdirSync('diagnosis');
             const report = fs.readFileSync(`diagnosis/${file}`, 'utf8').trim();
             const marker = '<!-- codex-issue-diagnosis -->';
-            const body = `${marker}\n## Codex diagnosis\n\n${report.slice(0, 6000)}`;
+            const body = `${marker}\n## Codex diagnosis\n\n${report.slice(0, 64000)}`;
             const issue = { ...context.repo, issue_number: Number(process.env.ISSUE_NUMBER) };
             const comments = await github.paginate(github.rest.issues.listComments, issue);
             const existing = comments.find(comment =>
