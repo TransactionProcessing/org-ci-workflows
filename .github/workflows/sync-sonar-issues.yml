@@ -1,0 +1,135 @@
+name: Sync SonarQube issues
+on:
+  workflow_call:
+    inputs:
+      project_key:
+        required: true
+        type: string
+      ce_task_id:
+        required: true
+        type: string
+      host_url:
+        type: string
+        default: https://sonarcloud.io
+      dry_run:
+        type: boolean
+        default: false
+      severities:
+        type: string
+        default: ""
+    secrets:
+      SONAR_TOKEN:
+        required: true
+      NEON_DATABASE_URL:
+        required: true
+permissions:
+  contents: read
+  issues: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: sonar-sync-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - run: npm install --no-save pg@8
+      - uses: actions/github-script@v7
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
+          SONAR_HOST_URL: ${{ inputs.host_url }}
+          SONAR_PROJECT_KEY: ${{ inputs.project_key }}
+          CE_TASK_ID: ${{ inputs.ce_task_id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SEVERITIES: ${{ inputs.severities }}
+        with:
+          script: |
+            const { Client } = require('pg');
+            const env = process.env;
+            const repo = `${context.repo.owner}/${context.repo.repo}`;
+            const host = env.SONAR_HOST_URL.replace(/\/$/, '');
+            const project = env.SONAR_PROJECT_KEY;
+            const dry = env.DRY_RUN === 'true';
+            if (!env.SONAR_TOKEN || !env.NEON_DATABASE_URL || !project || !env.CE_TASK_ID) throw Error('Missing sync configuration');
+            async function sonar(path, params) {
+              const url = new URL(path, host + '/');
+              for (const [k,v] of Object.entries(params)) url.searchParams.set(k, v);
+              const response = await fetch(url, {headers: {Authorization: 'Bearer ' + env.SONAR_TOKEN}, signal: AbortSignal.timeout(30000)});
+              if (!response.ok) throw Error('Sonar API returned ' + response.status + ' for ' + path);
+              return response.json();
+            }
+            let task;
+            for (let i=0; i<60; i++) {
+              task = (await sonar('/api/ce/task', {id:env.CE_TASK_ID})).task;
+              if (task.componentKey !== project) throw Error('Analysis project mismatch');
+              if (task.status === 'SUCCESS') break;
+              if (['FAILED','CANCELED'].includes(task.status)) throw Error('Analysis did not succeed');
+              await new Promise(r=>setTimeout(r,5000));
+            }
+            if (task?.status !== 'SUCCESS') throw Error('Analysis timed out');
+            const issues = [];
+            let total;
+            for (let page=1; ; page++) {
+              const data = await sonar('/api/issues/search', {components:project, resolved:'false', p:String(page), ps:'500'});
+              if (!data.paging || !Array.isArray(data.issues)) throw Error('Invalid issue response');
+              total ??= data.paging.total;
+              if (total !== data.paging.total || total > 10000) throw Error('Incomplete or changing result set');
+              issues.push(...data.issues);
+              if (issues.length >= total) break;
+              if (!data.issues.length) throw Error('Incomplete issue response');
+            }
+            if (new Set(issues.map(x=>x.key)).size !== total) throw Error('Incomplete issue keys');
+            const severities = new Set((env.SEVERITIES || '').split(',').map(x=>x.trim()).filter(Boolean));
+            const selected = issues.filter(x=>!severities.size || severities.has(x.severity));
+            const db = new Client({connectionString:env.NEON_DATABASE_URL, ssl:{rejectUnauthorized:true}, connectionTimeoutMillis:10000});
+            await db.connect();
+            try {
+              if (!dry) await db.query(`create table if not exists sonar_issue_sync (
+                repository text not null, project_key text not null, issue_key text not null,
+                github_number bigint not null, active boolean not null default true,
+                updated_at timestamptz not null default now(),
+                primary key(repository, project_key, issue_key))`);
+              const exists = (await db.query("select to_regclass('public.sonar_issue_sync') as name")).rows[0].name;
+              const rows = exists ? (await db.query('select * from sonar_issue_sync where repository=$1 and project_key=$2',[repo,project])).rows : [];
+              const mappings = new Map(rows.map(r=>[r.issue_key,r]));
+              let recovered;
+              async function recover(key) {
+                if (!recovered) {
+                  recovered = new Map();
+                  for await (const page of github.paginate.iterator(github.rest.issues.listForRepo,{...context.repo,state:'all',per_page:100})) {
+                    for (const issue of page.data) {
+                      if (issue.pull_request) continue;
+                      const match = issue.body?.match(/<!-- sonar-sync:([^\s]+) -->/);
+                      if (match) recovered.set(match[1], issue.number);
+                    }
+                  }
+                }
+                return recovered.get(key);
+              }
+              for (const issue of selected) {
+                const identity = project + ':' + issue.key;
+                const row = mappings.get(issue.key);
+                let number = row?.github_number || await recover(identity);
+                const title = '[SonarQube] ' + issue.message.slice(0,220);
+                const body = `[View in SonarQube](${host}/project/issues?id=${encodeURIComponent(project)}&issues=${encodeURIComponent(issue.key)}&open=${encodeURIComponent(issue.key)})\n\n- Rule: ${issue.rule}\n- Severity: ${issue.severity}\n- Component: ${issue.component}\n- Line: ${issue.line ?? 'N/A'}\n\n<!-- sonar-sync:${identity} -->`;
+                if (dry) { core.info(`Would ${number ? 'update' : 'create'} ${issue.key}`); continue; }
+                if (number) {
+                  await github.rest.issues.update({...context.repo,issue_number:Number(number),title,body,state:'open'});
+                } else {
+                  number = (await github.rest.issues.create({...context.repo,title,body,labels:['sonarqube']})).data.number;
+                }
+                await db.query(`insert into sonar_issue_sync(repository,project_key,issue_key,github_number,active)
+                  values($1,$2,$3,$4,true) on conflict(repository,project_key,issue_key)
+                  do update set github_number=excluded.github_number,active=true,updated_at=now()`,[repo,project,issue.key,number]);
+              }
+              const activeKeys = new Set(issues.map(x=>x.key));
+              for (const row of rows) {
+                if (!row.active || activeKeys.has(row.issue_key)) continue;
+                if (dry) { core.info('Would close ' + row.github_number); continue; }
+                await github.rest.issues.update({...context.repo,issue_number:Number(row.github_number),state:'closed',state_reason:'completed'});
+                await db.query('update sonar_issue_sync set active=false,updated_at=now() where repository=$1 and project_key=$2 and issue_key=$3',[repo,project,row.issue_key]);
+              }
+            } finally { await db.end(); }
