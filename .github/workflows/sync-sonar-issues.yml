@@ -95,24 +95,58 @@ jobs:
               const exists = (await db.query("select to_regclass('public.sonar_issue_sync') as name")).rows[0].name;
               const rows = exists ? (await db.query('select * from sonar_issue_sync where repository=$1 and project_key=$2',[repo,project])).rows : [];
               const mappings = new Map(rows.map(r=>[r.issue_key,r]));
-              let recovered;
-              async function recover(key) {
-                if (!recovered) {
-                  recovered = new Map();
-                  for await (const page of github.paginate.iterator(github.rest.issues.listForRepo,{...context.repo,state:'all',per_page:100})) {
-                    for (const issue of page.data) {
-                      if (issue.pull_request) continue;
-                      const match = issue.body?.match(/<!-- sonar-sync:([^\s]+) -->/);
-                      if (match) recovered.set(match[1], issue.number);
+              // Recover both current markers and the legacy "Sonar Key" tickets
+              // before creating or closing issues. Legacy keys must belong to this project.
+              const candidates = new Map();
+              const hostOrigin = new URL(host).origin;
+              for await (const page of github.paginate.iterator(github.rest.issues.listForRepo,{...context.repo,state:'all',per_page:100})) {
+                for (const issue of page.data) {
+                  if (issue.pull_request || !issue.body) continue;
+                  const marker = issue.body.match(/<!-- sonar-sync:([^\s]+) -->/);
+                  let key;
+                  let priority = 0;
+                  if (marker && marker[1].startsWith(project + ':')) {
+                    const candidate = marker[1].slice(project.length + 1);
+                    if (/^[A-Za-z0-9_-]+$/.test(candidate)) { key = candidate; priority = 2; }
+                  }
+                  if (!key) {
+                    const legacy = issue.body.match(/^Sonar Key:[ \t]*([A-Za-z0-9_-]+)[ \t]*\r?$/m);
+                    if (legacy) {
+                      const links = issue.body.match(/https?:\/\/[^\s)<>]+/g) || [];
+                      const matchesProject = links.some(link => {
+                        try {
+                          const url = new URL(link);
+                          return url.origin === hostOrigin && url.pathname === '/project/issues' &&
+                            url.searchParams.get('id') === project &&
+                            (url.searchParams.get('issues') || '').split(',').includes(legacy[1]);
+                        } catch { return false; }
+                      });
+                      if (matchesProject) { key = legacy[1]; priority = 1; }
                     }
                   }
+                  if (!key || mappings.has(key)) continue;
+                  const previous = candidates.get(key);
+                  if (previous && previous.priority === priority && previous.number !== issue.number) {
+                    throw Error('Ambiguous existing Sonar tickets for ' + key);
+                  }
+                  if (!previous || priority > previous.priority) {
+                    candidates.set(key, {number:issue.number, active:issue.state === 'open', priority});
+                  }
                 }
-                return recovered.get(key);
+              }
+              for (const [key, candidate] of candidates) {
+                if (dry) {
+                  core.info('Would import existing issue ' + candidate.number + ' for ' + key);
+                } else {
+                  await db.query(`insert into sonar_issue_sync(repository,project_key,issue_key,github_number,active)
+                    values($1,$2,$3,$4,$5) on conflict(repository,project_key,issue_key) do nothing`,[repo,project,key,candidate.number,candidate.active]);
+                }
+                mappings.set(key, {issue_key:key, github_number:candidate.number, active:candidate.active});
               }
               for (const issue of selected) {
                 const identity = project + ':' + issue.key;
                 const row = mappings.get(issue.key);
-                let number = row?.github_number || await recover(identity);
+                let number = row?.github_number;
                 const title = '[SonarQube] ' + issue.message.slice(0,220);
                 const body = `[View in SonarQube](${host}/project/issues?id=${encodeURIComponent(project)}&issues=${encodeURIComponent(issue.key)}&open=${encodeURIComponent(issue.key)})\n\n- Rule: ${issue.rule}\n- Severity: ${issue.severity}\n- Component: ${issue.component}\n- Line: ${issue.line ?? 'N/A'}\n\n<!-- sonar-sync:${identity} -->`;
                 if (dry) { core.info(`Would ${number ? 'update' : 'create'} ${issue.key}`); continue; }
@@ -126,7 +160,7 @@ jobs:
                   do update set github_number=excluded.github_number,active=true,updated_at=now()`,[repo,project,issue.key,number]);
               }
               const activeKeys = new Set(issues.map(x=>x.key));
-              for (const row of rows) {
+              for (const row of mappings.values()) {
                 if (!row.active || activeKeys.has(row.issue_key)) continue;
                 if (dry) { core.info('Would close ' + row.github_number); continue; }
                 await github.rest.issues.update({...context.repo,issue_number:Number(row.github_number),state:'closed',state_reason:'completed'});
