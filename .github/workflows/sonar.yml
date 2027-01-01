@@ -275,7 +275,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       ce_task_id: ${{ steps.task.outputs.ce_task_id }}
-      resolved_project: ${{ inputs.projectKey }}
+      resolved_project: ${{ steps.project.outputs.project }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -307,13 +307,22 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
               output.write('exclusions=' + ','.join(patterns) + '\n')
           PYTHON
+      - name: Resolve project key
+        id: project
+        shell: bash
+        env:
+          INPUT_PROJECT_KEY: ${{ inputs.projectKey }}
+        run: |
+          project="${INPUT_PROJECT_KEY:-${GITHUB_REPOSITORY#*/}}"
+          echo "project=$project" >> "$GITHUB_OUTPUT"
+
       - name: Analyze
         uses: SonarSource/sonarqube-scan-action@v6
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
         with:
           args: >-
-            -Dsonar.projectKey=${{ inputs.projectKey }}
+            -Dsonar.projectKey=${{ steps.project.outputs.project }}
             -Dsonar.organization=${{ inputs.organisation }}
             -Dsonar.sources=${{ inputs.node_sources }}
             -Dsonar.tests=${{ inputs.node_tests }}
