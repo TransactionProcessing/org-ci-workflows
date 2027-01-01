@@ -144,7 +144,7 @@ jobs:
           dotnet sonarscanner begin "${coverage_args[@]}" \
             /k:"${{ steps.project.outputs.project }}" \
             /o:"${{ inputs.organisation }}" \
-            /d:sonar.login="${{ secrets.SONAR_TOKEN }}" \
+            /d:sonar.token="${{ secrets.SONAR_TOKEN }}" \
             /d:sonar.host.url="https://sonarcloud.io" \
             /d:sonar.exclusions="$SONAR_EXCLUSIONS"
 
@@ -163,7 +163,7 @@ jobs:
         shell: bash
         run: |
           dotnet sonarscanner end \
-            /d:sonar.login="${{ secrets.SONAR_TOKEN }}"
+            /d:sonar.token="${{ secrets.SONAR_TOKEN }}"
 
       - name: Save analysis task ID
         if: inputs.upload_task_id && vars.SONAR_SYNC_ENABLED == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
