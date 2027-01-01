@@ -15,6 +15,15 @@ on:
       build_script:
         type: string
         default: ''
+      solution:
+        type: string
+        default: ''
+      test_script:
+        type: string
+        default: ''
+      coverage_format:
+        type: string
+        default: 'vscoveragexml'
       coverage_reports:
         type: string
         default: ''
@@ -39,6 +48,8 @@ on:
         required: false
       DOCKER_PASSWORD:
         required: false
+      NEON_DATABASE_URL:
+        required: false
       SONAR_TOKEN:
         required: true
 
@@ -47,8 +58,10 @@ jobs:
     runs-on: ubuntu-latest
     env:
       DOTNET_ROLL_FORWARD: ${{ inputs.dotnet_roll_forward }}
+      ASPNETCORE_ENVIRONMENT: Production
 
     outputs:
+      ce_task_id: ${{ steps.task.outputs.ce_task_id }}
       is_main: ${{ steps.branch.outputs.is_main }}
       resolved_project: ${{ steps.project.outputs.project }}
 
@@ -114,7 +127,20 @@ jobs:
 
       - name: Restore
         if: inputs.build_script == ''
-        run: dotnet restore
+        shell: bash
+        env:
+          SOLUTION: ${{ inputs.solution }}
+          PUBLIC_FEED: ${{ secrets.PUBLICFEEDURL }}
+          PRIVATE_FEED: ${{ secrets.PRIVATEFEED_URL }}
+        run: |
+          sources=()
+          if [[ -n "$PUBLIC_FEED" ]]; then sources+=(--source "$PUBLIC_FEED"); fi
+          if [[ -n "$PRIVATE_FEED" ]]; then sources+=(--source "$PRIVATE_FEED"); fi
+          if [[ -n "$SOLUTION" ]]; then
+            dotnet restore "$SOLUTION" "${sources[@]}"
+          else
+            dotnet restore "${sources[@]}"
+          fi
 
       - name: Restore using repository script
         if: inputs.build_script != ''
@@ -131,6 +157,7 @@ jobs:
         shell: bash
         env:
           SONAR_EXCLUSIONS: ${{ steps.exclusions.outputs.exclusions }}
+          COVERAGE_FORMAT: ${{ inputs.coverage_format }}
           COVERAGE_REPORTS: ${{ inputs.coverage_reports }}
           WORKSPACE_BASE_DIR: ${{ inputs.workspace_base_dir }}
         run: |
@@ -139,7 +166,10 @@ jobs:
             coverage_args+=("/d:sonar.projectBaseDir=$GITHUB_WORKSPACE")
           fi
           if [[ -n "$COVERAGE_REPORTS" && ( "$GITHUB_EVENT_NAME" == "pull_request" || "$GITHUB_EVENT_NAME" == "push" ) ]]; then
-            coverage_args+=("/d:sonar.cs.vscoveragexml.reportsPaths=$COVERAGE_REPORTS")
+            case "$COVERAGE_FORMAT" in
+              opencover|vscoveragexml) coverage_args+=("/d:sonar.cs.$COVERAGE_FORMAT.reportsPaths=$COVERAGE_REPORTS") ;;
+              *) echo "Unsupported coverage format: $COVERAGE_FORMAT" >&2; exit 1 ;;
+            esac
           fi
           dotnet sonarscanner begin "${coverage_args[@]}" \
             /k:"${{ steps.project.outputs.project }}" \
@@ -150,7 +180,15 @@ jobs:
 
       - name: Build
         if: inputs.build_script == ''
-        run: dotnet build --no-restore
+        shell: bash
+        env:
+          SOLUTION: ${{ inputs.solution }}
+        run: |
+          if [[ -n "$SOLUTION" ]]; then
+            dotnet build "$SOLUTION" --configuration Release --no-restore
+          else
+            dotnet build --configuration Release --no-restore
+          fi
 
       - name: Build using repository script
         if: inputs.build_script != ''
@@ -159,11 +197,30 @@ jobs:
           BUILD_SCRIPT: ${{ inputs.build_script }}
         run: bash "$BUILD_SCRIPT" build
 
+      - name: Test and collect coverage
+        if: inputs.test_script != '' && (github.event_name == 'pull_request' || github.event_name == 'push')
+        shell: bash
+        env:
+          TEST_SCRIPT: ${{ inputs.test_script }}
+        run: bash "$TEST_SCRIPT"
+
       - name: End Sonar
         shell: bash
         run: |
           dotnet sonarscanner end \
             /d:sonar.token="${{ secrets.SONAR_TOKEN }}"
+
+      - name: Read analysis task ID
+        id: task
+        if: inputs.sync_issues && vars.SONAR_SYNC_ENABLED == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        run: |
+          task_id=$(sed -n 's/^ceTaskId=//p' .sonarqube/out/.sonar/report-task.txt)
+          if [[ ! "$task_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "Invalid or missing analysis task ID" >&2
+            exit 1
+          fi
+          echo "ce_task_id=$task_id" >> "$GITHUB_OUTPUT"
 
       - name: Save analysis task ID
         if: inputs.upload_task_id && vars.SONAR_SYNC_ENABLED == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
@@ -188,89 +245,12 @@ jobs:
 
   sync-issues:
     needs: analyse
-    if: inputs.sync_issues && needs.analyse.outputs.is_main == 'true'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Fetch Sonar Issues
-        shell: bash
-        run: |
-          curl -u "${{ secrets.SONAR_TOKEN }}:" \
-          "https://sonarcloud.io/api/issues/search?componentKeys=${{ needs.analyse.outputs.resolved_project }}&severities=BLOCKER,CRITICAL&resolved=false" \
-          -o sonar.json
-
-      - name: Sync Issues to GitHub
-        uses: actions/github-script@v7
-        env:
-          PROJECT_KEY: ${{ needs.analyse.outputs.resolved_project }}
-        with:
-          script: |
-            const fs = require('fs');
-            const sonar = JSON.parse(fs.readFileSync('sonar.json', 'utf8'));
-
-            const owner = context.repo.owner;
-            const repo = context.repo.repo;
-            const projectKey = process.env.PROJECT_KEY;
-
-            const existingIssues = await github.paginate(
-              github.rest.issues.listForRepo,
-              { owner, repo, state: "open", per_page: 100 }
-            );
-
-            const map = new Map();
-
-            for (const issue of existingIssues) {
-              const match = issue.body?.match(/Sonar Key: ([A-Za-z0-9_-]+)/);
-              if (match) map.set(match[1], issue);
-            }
-
-            const active = new Set();
-
-            for (const s of sonar.issues) {
-              const key = s.key;
-              active.add(key);
-
-              const body = [
-                `Sonar Key: ${key}`,
-                ``,
-                `Severity: ${s.severity}`,
-                `Type: ${s.type}`,
-                ``,
-                `File: ${s.component}`,
-                `Line: ${s.line}`,
-                ``,
-                `Link:`,
-                `https://sonarcloud.io/project/issues?id=${projectKey}&issues=${key}`
-              ].join('\n');
-
-              const title = `[Sonar] ${s.message}`;
-
-              if (map.has(key)) {
-                await github.rest.issues.update({
-                  owner,
-                  repo,
-                  issue_number: map.get(key).number,
-                  title,
-                  body
-                });
-              } else {
-                await github.rest.issues.create({
-                  owner,
-                  repo,
-                  title,
-                  body,
-                  labels: ["sonar", s.severity.toLowerCase()]
-                });
-              }
-            }
-
-            for (const [key, issue] of map.entries()) {
-              if (!active.has(key)) {
-                await github.rest.issues.update({
-                  owner,
-                  repo,
-                  issue_number: issue.number,
-                  state: "closed"
-                });
-              }
-            }
+    if: inputs.sync_issues && vars.SONAR_SYNC_ENABLED == 'true' && needs.analyse.outputs.ce_task_id != ''
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/sync-sonar-issues.yml
+    with:
+      project_key: ${{ needs.analyse.outputs.resolved_project }}
+      ce_task_id: ${{ needs.analyse.outputs.ce_task_id }}
+    secrets: inherit
