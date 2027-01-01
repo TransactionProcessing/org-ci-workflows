@@ -38,7 +38,7 @@ on:
         default: ''
       coverage_format:
         type: string
-        default: 'vscoveragexml'
+        default: 'opencover'
       coverage_reports:
         type: string
         default: ''
