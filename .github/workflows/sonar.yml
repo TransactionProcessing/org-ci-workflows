@@ -15,6 +15,18 @@ on:
       build_script:
         type: string
         default: ''
+      language:
+        type: string
+        default: dotnet
+      node_version:
+        type: string
+        default: '24.x'
+      node_sources:
+        type: string
+        default: src
+      node_tests:
+        type: string
+        default: test
       docker_login:
         type: boolean
         default: false
@@ -58,6 +70,7 @@ on:
 
 jobs:
   analyse:
+    if: inputs.language == 'dotnet'
     runs-on: ubuntu-latest
     env:
       DOTNET_ROLL_FORWARD: ${{ inputs.dotnet_roll_forward }}
@@ -257,14 +270,76 @@ jobs:
           retention-days: 3
           overwrite: true
 
+  analyse-node:
+    if: inputs.language == 'node'
+    runs-on: ubuntu-latest
+    outputs:
+      ce_task_id: ${{ steps.task.outputs.ce_task_id }}
+      resolved_project: ${{ inputs.projectKey }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node_version }}
+          cache: npm
+      - name: Install dependencies
+        run: npm ci
+      - name: Test and collect coverage
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          npx --yes c8@10 --reporter=lcov --reporter=text npm test
+          test -s coverage/lcov.info
+      - name: Run tests
+        if: github.event_name == 'workflow_dispatch'
+        run: npm test
+      - name: Resolve exclusions
+        id: exclusions
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          from pathlib import Path
+          path = Path('.sonar-exclusions')
+          patterns = [line.strip() for line in path.read_text(encoding='utf-8-sig').splitlines()
+                      if line.strip() and not line.strip().startswith('#')] if path.is_file() else []
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('exclusions=' + ','.join(patterns) + '\n')
+          PYTHON
+      - name: Analyze
+        uses: SonarSource/sonarqube-scan-action@v6
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        with:
+          args: >-
+            -Dsonar.projectKey=${{ inputs.projectKey }}
+            -Dsonar.organization=${{ inputs.organisation }}
+            -Dsonar.sources=${{ inputs.node_sources }}
+            -Dsonar.tests=${{ inputs.node_tests }}
+            -Dsonar.exclusions=${{ steps.exclusions.outputs.exclusions }}
+            -Dsonar.test.exclusions=${{ inputs.node_tests }}/**/*
+            -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info
+      - name: Read analysis task ID
+        id: task
+        if: inputs.sync_issues && vars.SONAR_SYNC_ENABLED == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        run: |
+          task_id=$(sed -n 's/^ceTaskId=//p' .scannerwork/report-task.txt)
+          if [[ ! "$task_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "Invalid or missing analysis task ID" >&2
+            exit 1
+          fi
+          echo "ce_task_id=$task_id" >> "$GITHUB_OUTPUT"
+
   sync-issues:
-    needs: analyse
-    if: inputs.sync_issues && vars.SONAR_SYNC_ENABLED == 'true' && needs.analyse.outputs.ce_task_id != ''
+    needs: [analyse, analyse-node]
+    if: always() && inputs.sync_issues && vars.SONAR_SYNC_ENABLED == 'true' && (needs.analyse.outputs.ce_task_id != '' || needs.analyse-node.outputs.ce_task_id != '')
     permissions:
       contents: read
       issues: write
     uses: ./.github/workflows/sync-sonar-issues.yml
     with:
-      project_key: ${{ needs.analyse.outputs.resolved_project }}
-      ce_task_id: ${{ needs.analyse.outputs.ce_task_id }}
+      project_key: ${{ needs.analyse.outputs.resolved_project || needs.analyse-node.outputs.resolved_project }}
+      ce_task_id: ${{ needs.analyse.outputs.ce_task_id || needs.analyse-node.outputs.ce_task_id }}
     secrets: inherit
