@@ -9,13 +9,44 @@ on:
       organisation:
         required: true
         type: string
+      dotnet_version:
+        type: string
+        default: '9.0.x'
+      build_script:
+        type: string
+        default: ''
+      coverage_reports:
+        type: string
+        default: ''
+      workspace_base_dir:
+        type: boolean
+        default: false
+      dotnet_roll_forward:
+        type: string
+        default: 'Minor'
+      sync_issues:
+        type: boolean
+        default: true
+      upload_task_id:
+        type: boolean
+        default: false
     secrets:
+      PUBLICFEEDURL:
+        required: false
+      PRIVATEFEED_URL:
+        required: false
+      DOCKER_USERNAME:
+        required: false
+      DOCKER_PASSWORD:
+        required: false
       SONAR_TOKEN:
         required: true
 
 jobs:
   analyse:
     runs-on: ubuntu-latest
+    env:
+      DOTNET_ROLL_FORWARD: ${{ inputs.dotnet_roll_forward }}
 
     outputs:
       is_main: ${{ steps.branch.outputs.is_main }}
@@ -51,49 +82,113 @@ jobs:
       - name: Setup .NET
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '9.0.x'
+          dotnet-version: ${{ inputs.dotnet_version }}
 
       - name: Install SonarScanner
         run: dotnet tool install --global dotnet-sonarscanner
 
-      - name: Detect test projects
-        id: tests
+      - name: Resolve Sonar exclusions
+        id: exclusions
         shell: bash
         run: |
-          EXCLUSIONS=$(find . -name "*.Test*.csproj" \
-            | sed 's|^\./||' \
-            | sed 's|/[^/]*$|/**|' \
-            | tr '\n' ',')
-      
-          EXCLUSIONS=${EXCLUSIONS#,}
-      
-          echo "exclusions=$EXCLUSIONS" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          patterns = []
+          exclusions_file = Path('.sonar-exclusions')
+          if exclusions_file.is_file():
+              for line in exclusions_file.read_text(encoding='utf-8-sig').splitlines():
+                  pattern = line.strip()
+                  if pattern and not pattern.startswith('#'):
+                      patterns.append(pattern)
+
+          for project in sorted(Path('.').rglob('*.Test*.csproj')):
+              directory = project.parent
+              patterns.append(f'{directory.as_posix()}/**' if directory != Path('.') else project.as_posix())
+
+          exclusions = ','.join(dict.fromkeys(patterns))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'exclusions={exclusions}\n')
+          PY
 
       - name: Restore
+        if: inputs.build_script == ''
         run: dotnet restore
+
+      - name: Restore using repository script
+        if: inputs.build_script != ''
+        shell: bash
+        env:
+          BUILD_SCRIPT: ${{ inputs.build_script }}
+          PUBLIC_FEED: ${{ secrets.PUBLICFEEDURL }}
+          PRIVATE_FEED: ${{ secrets.PRIVATEFEED_URL }}
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: bash "$BUILD_SCRIPT" restore
 
       - name: Begin Sonar
         shell: bash
+        env:
+          SONAR_EXCLUSIONS: ${{ steps.exclusions.outputs.exclusions }}
+          COVERAGE_REPORTS: ${{ inputs.coverage_reports }}
+          WORKSPACE_BASE_DIR: ${{ inputs.workspace_base_dir }}
         run: |
-          dotnet sonarscanner begin \
+          coverage_args=()
+          if [[ "$WORKSPACE_BASE_DIR" == "true" ]]; then
+            coverage_args+=("/d:sonar.projectBaseDir=$GITHUB_WORKSPACE")
+          fi
+          if [[ -n "$COVERAGE_REPORTS" && ( "$GITHUB_EVENT_NAME" == "pull_request" || "$GITHUB_EVENT_NAME" == "push" ) ]]; then
+            coverage_args+=("/d:sonar.cs.vscoveragexml.reportsPaths=$COVERAGE_REPORTS")
+          fi
+          dotnet sonarscanner begin "${coverage_args[@]}" \
             /k:"${{ steps.project.outputs.project }}" \
             /o:"${{ inputs.organisation }}" \
-            /d:sonar.login="${{ secrets.SONAR_TOKEN }}" \
+            /d:sonar.token="${{ secrets.SONAR_TOKEN }}" \
             /d:sonar.host.url="https://sonarcloud.io" \
-            /d:sonar.exclusions="${{ steps.tests.outputs.exclusions }}"
+            /d:sonar.exclusions="$SONAR_EXCLUSIONS"
 
       - name: Build
+        if: inputs.build_script == ''
         run: dotnet build --no-restore
+
+      - name: Build using repository script
+        if: inputs.build_script != ''
+        shell: bash
+        env:
+          BUILD_SCRIPT: ${{ inputs.build_script }}
+        run: bash "$BUILD_SCRIPT" build
 
       - name: End Sonar
         shell: bash
         run: |
           dotnet sonarscanner end \
-            /d:sonar.login="${{ secrets.SONAR_TOKEN }}"
+            /d:sonar.token="${{ secrets.SONAR_TOKEN }}"
+
+      - name: Save analysis task ID
+        if: inputs.upload_task_id && vars.SONAR_SYNC_ENABLED == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        shell: bash
+        run: |
+          task_id=$(sed -n 's/^ceTaskId=//p' .sonarqube/out/.sonar/report-task.txt)
+          if [[ ! "$task_id" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            echo "Invalid or missing analysis task ID" >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/sonar-task"
+          printf '%s\n' "$task_id" > "$RUNNER_TEMP/sonar-task/ce-task-id.txt"
+
+      - name: Upload analysis task ID
+        if: inputs.upload_task_id && vars.SONAR_SYNC_ENABLED == 'true' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        uses: actions/upload-artifact@v4
+        with:
+          name: sonar-analysis-task
+          path: ${{ runner.temp }}/sonar-task/ce-task-id.txt
+          retention-days: 3
+          overwrite: true
 
   sync-issues:
     needs: analyse
-    if: needs.analyse.outputs.is_main == 'true'
+    if: inputs.sync_issues && needs.analyse.outputs.is_main == 'true'
     runs-on: ubuntu-latest
 
     steps:
