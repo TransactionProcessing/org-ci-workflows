@@ -56,31 +56,45 @@ jobs:
       - name: Install SonarScanner
         run: dotnet tool install --global dotnet-sonarscanner
 
-      - name: Detect test projects
-        id: tests
+      - name: Resolve Sonar exclusions
+        id: exclusions
         shell: bash
         run: |
-          EXCLUSIONS=$(find . -name "*.Test*.csproj" \
-            | sed 's|^\./||' \
-            | sed 's|/[^/]*$|/**|' \
-            | tr '\n' ',')
-      
-          EXCLUSIONS=${EXCLUSIONS#,}
-      
-          echo "exclusions=$EXCLUSIONS" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          patterns = []
+          exclusions_file = Path('.sonar-exclusions')
+          if exclusions_file.is_file():
+              for line in exclusions_file.read_text(encoding='utf-8-sig').splitlines():
+                  pattern = line.strip()
+                  if pattern and not pattern.startswith('#'):
+                      patterns.append(pattern)
+
+          for project in sorted(Path('.').rglob('*.Test*.csproj')):
+              directory = project.parent
+              patterns.append(f'{directory.as_posix()}/**' if directory != Path('.') else project.as_posix())
+
+          exclusions = ','.join(dict.fromkeys(patterns))
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'exclusions={exclusions}\n')
+          PY
 
       - name: Restore
         run: dotnet restore
 
       - name: Begin Sonar
         shell: bash
+        env:
+          SONAR_EXCLUSIONS: ${{ steps.exclusions.outputs.exclusions }}
         run: |
           dotnet sonarscanner begin \
             /k:"${{ steps.project.outputs.project }}" \
             /o:"${{ inputs.organisation }}" \
             /d:sonar.login="${{ secrets.SONAR_TOKEN }}" \
             /d:sonar.host.url="https://sonarcloud.io" \
-            /d:sonar.exclusions="${{ steps.tests.outputs.exclusions }}"
+            /d:sonar.exclusions="$SONAR_EXCLUSIONS"
 
       - name: Build
         run: dotnet build --no-restore
