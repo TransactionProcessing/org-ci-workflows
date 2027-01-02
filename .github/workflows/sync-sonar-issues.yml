@@ -62,13 +62,23 @@ jobs:
               return response.json();
             }
             const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-            const transient = error => [429, 500, 502, 503, 504].includes(error.status);
+            const rateLimited = error => error.status === 429 ||
+              (error.status === 403 && /secondary rate limit|rate limit exceeded|abuse/i.test(error.message || ''));
+            const transient = error => rateLimited(error) || [500, 502, 503, 504].includes(error.status);
             const retryDelay = (error, attempt) => {
               const retryAfter = Number(error.response?.headers?.['retry-after']);
-              if (Number.isFinite(retryAfter) && retryAfter > 60) throw error;
-              return Math.max(Number.isFinite(retryAfter) ? retryAfter * 1000 : 0,
-                Math.min(1000 * 2 ** attempt, 15000) + Math.floor(Math.random() * 1000));
+              if (Number.isFinite(retryAfter) && retryAfter > 900) throw error;
+              const backoff = rateLimited(error) ? Math.min(60000 * 2 ** attempt, 900000)
+                : Math.min(1000 * 2 ** attempt, 15000);
+              return Math.max(Number.isFinite(retryAfter) ? retryAfter * 1000 : 0, backoff)
+                + Math.floor(Math.random() * 1000);
             };
+            let lastWrite = 0;
+            async function githubWrite(operation) {
+              await sleep(Math.max(0, 2000 - (Date.now() - lastWrite)));
+              try { return await operation(); }
+              finally { lastWrite = Date.now(); }
+            }
             async function retryGithub(operation) {
               for (let attempt=0; ; attempt++) {
                 try { return await operation(); }
@@ -97,7 +107,7 @@ jobs:
             async function createIssue(identity, title, body) {
               for (let attempt=0; ; attempt++) {
                 try {
-                  return (await github.rest.issues.create({...context.repo,title,body,labels:['sonarqube']})).data.number;
+                  return (await githubWrite(() => github.rest.issues.create({...context.repo,title,body,labels:['sonarqube']}))).data.number;
                 } catch (error) {
                   if (!transient(error)) throw error;
                   const delay = retryDelay(error, attempt);
@@ -199,7 +209,7 @@ jobs:
                 const body = `[View in SonarQube](${host}/project/issues?id=${encodeURIComponent(project)}&issues=${encodeURIComponent(issue.key)}&open=${encodeURIComponent(issue.key)})\n\n- Rule: ${issue.rule}\n- Severity: ${issue.severity}\n- Component: ${issue.component}\n- Line: ${issue.line ?? 'N/A'}\n\n<!-- sonar-sync:${identity} -->`;
                 if (dry) { core.info(`Would ${number ? 'update' : 'create'} ${issue.key}`); continue; }
                 if (number) {
-                  await retryGithub(() => github.rest.issues.update({...context.repo,issue_number:Number(number),title,body,state:'open'}));
+                  await retryGithub(() => githubWrite(() => github.rest.issues.update({...context.repo,issue_number:Number(number),title,body,state:'open'})));
                 } else {
                   number = await createIssue(identity, title, body);
                 }
@@ -211,7 +221,7 @@ jobs:
               for (const row of mappings.values()) {
                 if (!row.active || activeKeys.has(row.issue_key)) continue;
                 if (dry) { core.info('Would close ' + row.github_number); continue; }
-                await retryGithub(() => github.rest.issues.update({...context.repo,issue_number:Number(row.github_number),state:'closed',state_reason:'completed'}));
+                await retryGithub(() => githubWrite(() => github.rest.issues.update({...context.repo,issue_number:Number(row.github_number),state:'closed',state_reason:'completed'})));
                 await db.query('update sonar_issue_sync set active=false,updated_at=now() where repository=$1 and project_key=$2 and issue_key=$3',[repo,project,row.issue_key]);
               }
             } finally { await db.end(); }
