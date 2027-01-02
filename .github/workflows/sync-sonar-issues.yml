@@ -61,6 +61,54 @@ jobs:
               if (!response.ok) throw Error('Sonar API returned ' + response.status + ' for ' + path);
               return response.json();
             }
+            const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+            const transient = error => [429, 500, 502, 503, 504].includes(error.status);
+            const retryDelay = (error, attempt) => {
+              const retryAfter = Number(error.response?.headers?.['retry-after']);
+              if (Number.isFinite(retryAfter) && retryAfter > 60) throw error;
+              return Math.max(Number.isFinite(retryAfter) ? retryAfter * 1000 : 0,
+                Math.min(1000 * 2 ** attempt, 15000) + Math.floor(Math.random() * 1000));
+            };
+            async function retryGithub(operation) {
+              for (let attempt=0; ; attempt++) {
+                try { return await operation(); }
+                catch (error) {
+                  if (!transient(error) || attempt >= 4) throw error;
+                  const delay = retryDelay(error, attempt);
+                  core.warning('GitHub API returned ' + error.status + '; retrying in ' + delay + 'ms');
+                  await sleep(delay);
+                }
+              }
+            }
+            async function findCreatedIssue(identity) {
+              const marker = '<!-- sonar-sync:' + identity + ' -->';
+              return retryGithub(async () => {
+                let number;
+                for await (const page of github.paginate.iterator(github.rest.issues.listForRepo,{...context.repo,state:'all',per_page:100})) {
+                  for (const issue of page.data) {
+                    if (issue.pull_request || !issue.body?.includes(marker)) continue;
+                    if (number && number !== issue.number) throw Error('Ambiguous existing Sonar tickets for ' + identity);
+                    number = issue.number;
+                  }
+                }
+                return number;
+              });
+            }
+            async function createIssue(identity, title, body) {
+              for (let attempt=0; ; attempt++) {
+                try {
+                  return (await github.rest.issues.create({...context.repo,title,body,labels:['sonarqube']})).data.number;
+                } catch (error) {
+                  if (!transient(error)) throw error;
+                  const delay = retryDelay(error, attempt);
+                  core.warning('GitHub issue creation returned ' + error.status + '; checking for an existing marker');
+                  await sleep(delay);
+                  const existing = await findCreatedIssue(identity);
+                  if (existing) return existing;
+                  if (attempt >= 4) throw error;
+                }
+              }
+            }
             let task;
             for (let i=0; i<60; i++) {
               task = (await sonar('/api/ce/task', {id:env.CE_TASK_ID})).task;
@@ -151,9 +199,9 @@ jobs:
                 const body = `[View in SonarQube](${host}/project/issues?id=${encodeURIComponent(project)}&issues=${encodeURIComponent(issue.key)}&open=${encodeURIComponent(issue.key)})\n\n- Rule: ${issue.rule}\n- Severity: ${issue.severity}\n- Component: ${issue.component}\n- Line: ${issue.line ?? 'N/A'}\n\n<!-- sonar-sync:${identity} -->`;
                 if (dry) { core.info(`Would ${number ? 'update' : 'create'} ${issue.key}`); continue; }
                 if (number) {
-                  await github.rest.issues.update({...context.repo,issue_number:Number(number),title,body,state:'open'});
+                  await retryGithub(() => github.rest.issues.update({...context.repo,issue_number:Number(number),title,body,state:'open'}));
                 } else {
-                  number = (await github.rest.issues.create({...context.repo,title,body,labels:['sonarqube']})).data.number;
+                  number = await createIssue(identity, title, body);
                 }
                 await db.query(`insert into sonar_issue_sync(repository,project_key,issue_key,github_number,active)
                   values($1,$2,$3,$4,true) on conflict(repository,project_key,issue_key)
@@ -163,7 +211,7 @@ jobs:
               for (const row of mappings.values()) {
                 if (!row.active || activeKeys.has(row.issue_key)) continue;
                 if (dry) { core.info('Would close ' + row.github_number); continue; }
-                await github.rest.issues.update({...context.repo,issue_number:Number(row.github_number),state:'closed',state_reason:'completed'});
+                await retryGithub(() => github.rest.issues.update({...context.repo,issue_number:Number(row.github_number),state:'closed',state_reason:'completed'}));
                 await db.query('update sonar_issue_sync set active=false,updated_at=now() where repository=$1 and project_key=$2 and issue_key=$3',[repo,project,row.issue_key]);
               }
             } finally { await db.end(); }
